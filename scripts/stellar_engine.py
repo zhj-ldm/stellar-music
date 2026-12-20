@@ -850,19 +850,19 @@ BASS_PATTERNS = {
 }
 
 BUS_NAMES = ['sub', 'bass', 'pads', 'choir', 'ost', 'lead', 'brass',
-             'pluck', 'bells', 'drums', 'fx']
+             'pluck', 'bells', 'drums', 'fx', 'piano']
 
 # 总线混音预设（《星海远征》调校值）：静态电平 / 混响发送量 / 高通分频点
 MIX_PRESET = {
     'gain': {'sub': 0.60, 'bass': 0.82, 'pads': 1.78, 'choir': 2.45, 'ost': 9.60,
              'lead': 0.88, 'brass': 0.87, 'pluck': 4.30, 'bells': 3.10,
-             'drums': 0.76, 'fx': 0.86},
+             'drums': 0.76, 'fx': 0.86, 'piano': 1.0},
     'send': {'sub': 0.010, 'bass': 0.020, 'pads': 0.30, 'choir': 0.36, 'ost': 0.22,
              'lead': 0.28, 'brass': 0.24, 'pluck': 0.28, 'bells': 0.44,
-             'drums': 0.100, 'fx': 0.30},
+             'drums': 0.100, 'fx': 0.30, 'piano': 0.26},
     'hpf': {'sub': 22.0, 'bass': 32.0, 'pads': 140.0, 'choir': 180.0, 'ost': 170.0,
             'lead': 130.0, 'brass': 80.0, 'pluck': 150.0, 'bells': 450.0,
-            'drums': 30.0, 'fx': None},
+            'drums': 30.0, 'fx': None, 'piano': 28.0},
     'delay': {'pluck': (0.30, 0.75, 0.42, 5), 'bells': (0.38, 0.75, 0.45, 5),
               'lead': (0.12, 1.50, 0.32, 3)},   # 总线: (湿声量, 延迟[拍], 反馈, 回声次数)
 }
@@ -929,9 +929,9 @@ class Score:
 
 # 层（跟随和弦时间线）与单次事件（cue）
 LAYER_CMDS = {'pad', 'choir', 'sub', 'subpulse', 'brass', 'ost', 'oststack', 'harp',
-              'bass', 'drums', 'heart', 'hats', 'chime', 'shimmer', 'highnote', 'theme'}
+              'bass', 'drums', 'heart', 'hats', 'chime', 'shimmer', 'highnote', 'theme', 'piano'}
 CUE_CMDS = {'bell', 'hit', 'fill', 'roll', 'groove', 'impact', 'braam', 'riser',
-            'rev', 'whoosh', 'wind', 'stab', 'subhit', 'subdrone'}
+            'rev', 'whoosh', 'wind', 'stab', 'subhit', 'subdrone', 'pnote'}
 
 
 def _num(tok):
@@ -1263,6 +1263,55 @@ def _req(p, key, L):
     if key not in p:
         raise ScoreError(f'第 {L.line} 行：{L.cmd} 缺少必需参数 {key}=')
     return p[key]
+
+
+# ============================================================================
+# 钢琴音色：模态加性合成（非谐分音 + 双段衰减 + 击弦点梳状滤波 + 多弦拍频 + 击弦噪声）
+# ============================================================================
+def piano_note(x, dur_s: float = 1.2, *, gain: float = 1.0, bright: float = 0.74,
+               decay: float = 1.0, pan: float = 0.0, seed: int = 0,
+               ring: float = None) -> np.ndarray:
+    """音乐会三角钢琴单音。x 为 MIDI 音高；dur_s 为按键时长（决定总长下限）；
+    bright 控制击弦硬度/高频分音（0.4 暗 ~ 0.95 亮）；decay 缩放整琴延音。"""
+    rng = np.random.default_rng(seed)
+    midi = int(round(float(x)))
+    f0 = hz_of(midi)
+    # 低音弦长、延音久；高音短
+    tau0 = decay * 3.1 * (261.63 / max(f0, 27.5)) ** 0.40
+    tau0 = float(np.clip(tau0, 0.55, 5.5))
+    total = dur_s + (tau0 * 1.6 if ring is None else ring)
+    total = float(min(total, 9.0))
+    n = int(np.ceil(total * SR))
+    t = np.arange(n, dtype=float) / SR
+    inharm = 1.5e-4 * (2.0 ** ((midi - 60) / 12.0 * 0.85))
+    kmax = min(30, int(0.45 * SR / f0))
+    x0 = 0.118                       # 击弦点 ≈ 1/8.5 弦长 → 该处节点分音被削弱
+    out = np.zeros((n, 2))
+    for ch, cents in enumerate((-0.55, 0.55)):   # 三弦组失谐 → 慢速拍频与立体展宽
+        y = np.zeros(n)
+        for k in range(1, kmax + 1):
+            fk = f0 * k * np.sqrt(1.0 + inharm * k * k)
+            if fk > 0.45 * SR:
+                break
+            comb = abs(math.sin(math.pi * k * x0)) * 0.82 + 0.18
+            amp = (bright ** (0.42 * (k - 1))) * comb / (k ** 0.98)
+            tau = tau0 / (1.0 + 0.16 * (k - 1) + 0.035 * (k - 1) ** 2)
+            det = 2.0 ** (cents * (1.0 + 0.15 * k) / 1200.0)
+            ph = rng.uniform(0, 2 * np.pi)
+            env = 0.70 * np.exp(-t / (tau * 0.22)) + 0.30 * np.exp(-t / tau)
+            y += amp * np.sin(2.0 * np.pi * fk * det * t + ph) * env
+        out[:, ch] = y
+    # 起音 2.2ms 平滑 + 击弦毛毡噪声 + 琴槌低频“咚”
+    out *= (1.0 - np.exp(-t / 0.0022))[:, None]
+    nz = rng.standard_normal(n)
+    hammer = bp(nz, 1400.0, 5200.0, order=2) * np.exp(-t / 0.0045) * (0.06 + 0.13 * bright)
+    thump = np.sin(2.0 * np.pi * min(f0 * 0.5, 160.0) * t) * np.exp(-t / 0.028) * 0.08
+    out += (hammer + thump)[:, None]
+    fo = min(n, int(0.5 * SR))
+    out[-fo:] *= np.linspace(1.0, 0.0, fo)[:, None] ** 2
+    lw = 0.56 + 0.44 * float(np.clip((midi - 28) / 40.0, 0.0, 1.0))   # 低音区等峰值→降权，平衡响度
+    out = normalize(out, 1.0) * gain * lw
+    return pan_signal(out, pan)
 
 
 class Renderer:
@@ -1666,6 +1715,61 @@ class Renderer:
                                     a=att, r=rel, voices=voices, seed=self.sd())
                 self._place_time('lead', sig, t0)
 
+    def L_piano(self, L):
+        """钢琴分解和弦层：按和弦 voicing 弹奏分解/柱式和弦。
+        voice=pad|arp|choir（取哪一组 voicing 音） 或 notes=音高列表；pattern=下标序列。"""
+        p = L.p
+        div = int(p.get('div', 8))
+        eighth = div == 8
+        step = 0.5 if eighth else 0.25
+        octv = int(p.get('octave', 0))
+        bright = float(p.get('bright', 0.70))
+        decay = float(p.get('decay', 0.95))
+        width = float(p.get('width', 0.28))
+        use = str(p.get('voice', 'pad'))
+        custom = isinstance(p.get('pattern'), list)
+        for bar0, beat0, beats, ch, t in self.iter_seg(L):
+            g = ramp(p.get('gain', 0.20), t)
+            v = self.voicing(ch)
+            if 'notes' in p:
+                arp = self._notes(p['notes'], ch)
+            else:
+                arp = [m + octv for m in v.get(use, v['arp'])]
+            rng = np.random.default_rng(self.sd() + 77)
+            pat = p['pattern'] if custom else (P8 if eighth else P16)
+            acc = ACC_CUSTOM if custom else (ACC8 if eighth else ACC16)
+            nsteps = int(round(beats / step))
+            for s in range(nsteps):
+                idx = int(pat[s % len(pat)]) % len(arp)
+                note = arp[idx]
+                gg = g * acc[s % len(acc)] * rng.uniform(0.92, 1.05)
+                pan = width * (1 if s % 2 == 0 else -1) * rng.uniform(0.6, 1.0)
+                sig = piano_note(note, 0.25, gain=gg, bright=bright, decay=decay, pan=pan,
+                                 seed=self.sd())
+                self.place('piano', sig, bar0, beat0 + s * step, offset=float(rng.uniform(-0.005, 0.004)))
+                self._m('Piano', bar0, beat0 + s * step, 0.9, note,
+                        int(np.clip(round(42 + gg * 170 * acc[s % len(acc)]), 30, 118)))
+
+    def C_pnote(self, L):
+        """钢琴单音/和弦事件：pnote bar= beat= notes=C4,E4,G4 [dur= gain= bright= decay= pan= strum=]"""
+        p = L.p
+        bar = float(_req(p, 'bar', L))
+        beat = float(p.get('beat', 0.0))
+        ch = str(p.get('chord', self.chord_at(bar)))
+        notes = self._notes(_req(p, 'notes', L), ch)
+        dur = float(p.get('dur', 1.6))
+        g = float(p.get('gain', 0.22))
+        bright = float(p.get('bright', 0.74))
+        decay = float(p.get('decay', 1.0))
+        pan = float(p.get('pan', 0.0))
+        strum = float(p.get('strum', 0.010))
+        for i, nt in enumerate(notes):
+            sig = piano_note(nt, dur, gain=g * (0.92 + 0.08 * (i % 2)), bright=bright,
+                             decay=decay, pan=pan, seed=self.sd())
+            self.place('piano', sig, bar, beat + i * strum / self.beat_s,
+                       offset=float(np.random.default_rng(self.sd()).uniform(-0.004, 0.004)))
+            self._m('Piano', bar, beat, dur, nt, int(np.clip(round(46 + g * 150), 34, 120)))
+
     def L_theme(self, L):
         """演奏命名旋律：theme 名称 [seg=a-b] [start=小节] inst=strings|horn|trumpet|choir|bell ..."""
         p = L.p
@@ -1676,8 +1780,8 @@ class Renderer:
             raise ScoreError(f'第 {L.line} 行：theme 引用了未定义的旋律 {name!r}（已定义：{list(self.sc.melodies)}）')
         mel = self.sc.melodies[name]
         inst = str(p.get('inst', 'strings'))
-        if inst not in ('strings', 'horn', 'trumpet', 'choir', 'bell'):
-            raise ScoreError(f'第 {L.line} 行：theme 的 inst 只能是 strings/horn/trumpet/choir/bell，得到 {inst!r}')
+        if inst not in ('strings', 'horn', 'trumpet', 'choir', 'bell', 'piano'):
+            raise ScoreError(f'第 {L.line} 行：theme 的 inst 只能是 strings/horn/trumpet/choir/bell/piano，得到 {inst!r}')
         seg = p.get('seg')
         if seg is not None:
             m = re.match(r'^(\d+)-(\d+)$', str(seg))
@@ -1693,18 +1797,19 @@ class Renderer:
             raise ScoreError(f'第 {L.line} 行：旋律 {name} 在 seg={a}-{b} 范围内没有音符')
         start = float(p['start']) if 'start' in p else (L.frm + a)
         semis = int(p.get('semis', 0))
-        defaults = {'strings': 0.22, 'horn': 0.16, 'trumpet': 0.10, 'choir': 0.12, 'bell': 0.08}
+        defaults = {'strings': 0.22, 'horn': 0.16, 'trumpet': 0.10, 'choir': 0.12, 'bell': 0.08, 'piano': 0.24}
         gain = float(p.get('gain', defaults[inst]))
-        cuts = {'strings': 3800.0, 'horn': 2500.0, 'trumpet': 3000.0, 'choir': 4200.0, 'bell': 3000.0}
+        cuts = {'strings': 3800.0, 'horn': 2500.0, 'trumpet': 3000.0, 'choir': 4200.0, 'bell': 3000.0, 'piano': 3800.0}
         self.play_theme(sub, start - a, inst, semitones=semis, gain=gain,
                         cutoff=float(p.get('cutoff', cuts[inst])),
                         legato=float(p.get('legato', 0.95)), vowel=str(p.get('vowel', 'ah')),
                         bell_dur=float(p.get('bell_dur', 3.0)), bell_decay=float(p.get('bell_decay', 1.0)),
-                        bell_bright=float(p.get('bell_bright', 0.8)), decay_gain=float(p.get('decay_gain', 1.0)))
+                        bell_bright=float(p.get('bell_bright', 0.8)), decay_gain=float(p.get('decay_gain', 1.0)),
+                        bright=float(p.get('bright', 0.72)), decay=float(p.get('decay', 1.0)))
 
     def play_theme(self, theme, start_bar, kind, *, semitones=0, gain=1.0, cutoff=3800.0,
                    legato=0.95, vowel='ah', bell_dur=3.0, bell_decay=1.0, bell_bright=0.8,
-                   decay_gain=1.0):
+                   decay_gain=1.0, bright=0.72, decay=1.0):
         rng = np.random.default_rng(self.sd() + 4242)
         for idx, (rb, b, db_, nt) in enumerate(theme):
             midi = note_to_midi(nt) + semitones
@@ -1738,8 +1843,16 @@ class Renderer:
                 sig = bell_note(midi, min(ln, 6.0), gain=gg * vel, decay=bell_decay,
                                 bright=bell_bright, pan=float(rng.uniform(-0.3, 0.3)), seed=self.sd())
                 self.place('bells', sig, bar, b)
+            elif kind == 'piano':
+                ln = max(0.12, dur_s * legato)
+                b_eff = float(np.clip(bright * (0.80 + 0.24 * vel), 0.25, 0.98))
+                sig = piano_note(midi, ln, gain=gg * vel, bright=b_eff, decay=decay,
+                                 pan=float(rng.uniform(-0.05, 0.05)), seed=self.sd())
+                self.place('piano', sig, bar, b, offset=float(rng.uniform(-0.006, 0.004)))
             if kind in ('strings', 'horn', 'trumpet'):
                 self._m('Lead Melody', bar, b, db_, midi, int(np.clip(96 + round(gg * 80), 40, 127)))
+            elif kind == 'piano':
+                self._m('Piano', bar, b, db_, midi, int(np.clip(round(38 + gg * 190 * vel), 30, 122)))
 
     # ========================================================================
     # 空间氛围与效果
@@ -2219,12 +2332,13 @@ def write_midi(path: str, rend: Renderer, score: Score):
 
     # 和声轨：由和弦时间线生成（合唱声部下方三音，低八度）
     chord_ev = []
-    for seg in rend.chord_segs:
+    for seg in rend.chord_segs if not logs.get('Piano') else []:
         v = rend.voicing(seg.chord)['choir']
         for nt in v[:3]:
             chord_ev.append((seg.start, 0.0, seg.dur * 4.0 - 0.15, nt - 12, 70))
 
     track_specs = [
+        ('Piano (Grand)', 0, 4, logs.get('Piano', [])),
         ('Lead Melody (Strings/Horn)', 48, 0, logs.get('Lead Melody', [])),
         ('Choir/Horn Harmony', 52, 1, chord_ev),
         ('Bass Synth', 38, 2, logs.get('Bass', [])),

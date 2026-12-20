@@ -20,7 +20,7 @@
 pip install numpy scipy soundfile            # 可选：ffmpeg 用于导出 MP3
 python scripts/stellar_engine.py assets/minimal_demo.star -o out   # 约 7 秒
 python scripts/stellar_engine.py assets/stellar_odyssey.star -o out # 约 45 秒
-# 选项：--no-mp3  --no-midi  --stems（额外输出 11 条总线分轨）  -q
+# 选项：--no-mp3  --no-midi  --stems（额外输出 12 条总线（含钢琴）分轨）  -q
 ```
 
 ## 星谱长什么样
@@ -78,7 +78,7 @@ stellar-music/
 | ② 乐理 | 和弦符号 → 自动 voicing：bass 1 音、pad 6 音、arp 4 音、choir 4 音 |
 | ③ 合成 | 失谐多声部振荡器、弦乐/圆号/小号/合唱共振峰/竖琴/钟琴/braam/铺底/贝斯/固定音型、整套鼓组、冲击/上升/反向吊镲/风/闪烁高音 |
 | ④ 编曲 | 层随和弦时间线铺开，`a:b` 渐变；事件按绝对小节落位；时间偏移与声像随机化 |
-| ⑤ 混音 | 11 条总线 → 乒乓延迟 → 静态增益 + 高通 → FFT 卷积混响 → 求和 |
+| ⑤ 混音 | 12 条总线（含钢琴） → 乒乓延迟 → 静态增益 + 高通 → FFT 卷积混响 → 求和 |
 | ⑥ 母带导出 | 倾斜 EQ → 推子自动化 → 粘合压缩 → 软限幅（-2.3 dBFS）→ 淡出 → 24-bit WAV / 320k MP3 / Type-1 MIDI |
 
 ## 回归对照
